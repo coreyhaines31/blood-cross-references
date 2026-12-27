@@ -1,0 +1,217 @@
+/// The cross-reference index: loads the TSK data file and answers lookups by verse.
+namespace xref
+
+/// The most bytes a data file may hold once decompressed.
+pub const MAX_DATA_BYTES: u64 = 67_108_864
+
+/// One TSK entry for a verse: the references TSK lists under one catchword, in TSK order.
+/// `entry` is TSK's sort order within the verse. The catchword itself is not kept.
+@derive(Eq, Show)
+pub struct Entry {
+    pub entry: u64
+    pub references: Vec<Reference>
+}
+
+/// A data file that is not in the format `tools/prepare_tsk.py` writes.
+@derive(Eq, Show)
+pub struct BadData {
+    /// The line it failed on, from 1; 0 when the file as a whole is bad.
+    pub line: u64
+    pub reason: str
+}
+
+// Where one verse's lines sit in the text.
+@derive(Copy)
+priv struct Span {
+    from: u64
+    to: u64
+    line: u64
+}
+
+/// TSK data, indexed by verse. Build one with `Index.load` or `Index.from_bytes`.
+pub struct Index {
+    priv text: str
+    priv spans: Map<u64, Span>
+    priv entries: u64
+}
+
+/// Reads the data file at `path`: `data/tsk.tsv.gz` or an uncompressed copy of it.
+pub fn Index.load(path: str) -> Index needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    Index.from_bytes(std.sys.Fs.read(path)?)?
+}
+
+/// Indexes TSK data given as bytes, gzip-compressed or plain.
+pub fn Index.from_bytes(move bytes: Vec<u8>) -> Index fails { BadData } {
+    let plain = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        std.compress.gzip.decompress(bytes, MAX_DATA_BYTES) catch {
+            e => fail BadData { line: 0, reason: "gzip data is damaged ($e)" },
+        }
+    } else {
+        bytes
+    }
+    let text = std.text.from_utf8(plain) catch {
+        std.Malformed { .. } => fail BadData { line: 0, reason: "not UTF-8 text" },
+    }
+    Index.from_text(move text)?
+}
+
+/// Indexes TSK data given as text: tab-separated lines of book, chapter, verse, entry and
+/// references, with `#` comment lines. Each verse's lines must be next to each other.
+pub fn Index.from_text(move text: str) -> Index fails { BadData } {
+    let spans: Map<u64, Span> = Map.new()
+    let entries: u64 = 0
+    let at: u64 = 0
+    let line: u64 = 0
+    let last_key: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        line += 1
+        if end > at && text.byte(at) != '#' {
+            let fields = field_bounds(text, at, end, line)?
+            let key = verse_key(read_number(text, at, fields.0, line)?, read_number(text, fields.0 + 1, fields.1, line)?, read_number(text, fields.1 + 1, fields.2, line)?)
+            read_number(text, fields.2 + 1, fields.3, line)?
+            if key == last_key {
+                let span = spans.lookup(key) ?? Span { from: at, to: end, line }
+                spans.insert(key, Span { to: end, ..span })
+            } else if spans.contains(key) {
+                fail BadData { line, reason: "this verse's lines are not next to each other" }
+            } else {
+                spans.insert(key, Span { from: at, to: end, line })
+            }
+            last_key = key
+            entries += 1
+        }
+        at = end + 1
+    }
+    if entries == 0 {
+        fail BadData { line: 0, reason: "no entries" }
+    }
+    Index { text, spans, entries }
+}
+
+/// How many verses have at least one entry.
+pub fn Index.verse_count(idx: Index) -> u64 {
+    idx.spans.len()
+}
+
+/// How many entries the data holds, over all verses.
+pub fn Index.entry_count(idx: Index) -> u64 {
+    idx.entries
+}
+
+/// True when TSK lists cross references for `v`.
+pub fn Index.contains(idx: Index, v: Verse) -> bool {
+    idx.spans.contains(verse_key(v.book.to_u64(), v.chapter.to_u64(), v.verse.to_u64()))
+}
+
+/// The entries TSK lists for `v`, in TSK order, exactly as the data holds them. Empty when TSK
+/// has nothing for `v`.
+pub fn Index.entries(idx: Index, v: Verse) -> Vec<Entry> fails { BadData } {
+    let out: Vec<Entry> = []
+    let key = verse_key(v.book.to_u64(), v.chapter.to_u64(), v.verse.to_u64())
+    let .Some(span) = idx.spans.lookup(key) else { return out }
+    let at = span.from
+    let line = span.line
+    while at < span.to {
+        let end = idx.text.find_from("\n", at) ?? idx.text.len()
+        if end > at && idx.text.byte(at) != '#' {
+            let fields = field_bounds(idx.text, at, end, line)?
+            let entry = read_number(idx.text, fields.2 + 1, fields.3, line)?
+            let list: str = idx.text[fields.3 + 1..end].clone()
+            let references: Vec<Reference> = []
+            for item in list.split(";") {
+                let r = Reference.parse_compact(item) catch {
+                    BadReference { input, reason } => fail BadData { line, reason: "\"$input\": $reason" },
+                }
+                references.push(r)
+            }
+            out.push(Entry { entry, references })
+        }
+        at = end + 1
+        line += 1
+    }
+    out
+}
+
+/// The cross references for `v`: TSK's entries in TSK order, each reference listed once (where
+/// it first appears), entries left empty by that dropped, and at most `limit` references in all.
+pub fn Index.lookup(idx: Index, v: Verse, limit: Option<u64>) -> Vec<Entry> fails { BadData } {
+    dedupe(idx.entries(v)?, limit)
+}
+
+/// Keeps the first appearance of each reference across `entries`, in order, drops entries left
+/// empty, and stops after `limit` references when one is given.
+pub fn dedupe(move entries: Vec<Entry>, limit: Option<u64>) -> Vec<Entry> {
+    let cap = limit ?? std.u64.MAX
+    let seen: Set<Reference> = Set.new()
+    let out: Vec<Entry> = []
+    for e in entries {
+        if seen.len() >= cap {
+            break
+        }
+        let kept: Vec<Reference> = []
+        for r in e.references {
+            if seen.len() < cap && seen.insert(r) {
+                kept.push(r)
+            }
+        }
+        if !kept.is_empty() {
+            out.push(Entry { entry: e.entry, references: kept })
+        }
+    }
+    out
+}
+
+/// Every reference in `entries`, in order.
+pub fn flatten(entries: Vec<Entry>) -> Vec<Reference> {
+    let out: Vec<Reference> = []
+    for e in entries {
+        for r in e.references {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// How many references `entries` hold in all.
+pub fn reference_count(entries: Vec<Entry>) -> u64 {
+    let n: u64 = 0
+    for e in entries {
+        n += e.references.len()
+    }
+    n
+}
+
+priv fn verse_key(book: u64, chapter: u64, verse: u64) -> u64 {
+    book * 1_000_000 + chapter * 1_000 + verse
+}
+
+// The positions of the four tabs on the line text[at..end].
+priv fn field_bounds(text: str, at: u64, end: u64, line: u64) -> (u64, u64, u64, u64) fails { BadData } {
+    let tabs: Vec<u64> = []
+    for i in at..end {
+        if text.byte(i) == '\t' {
+            tabs.push(i)
+        }
+    }
+    if tabs.len() != 4 {
+        fail BadData { line, reason: "expected 5 tab-separated fields, found ${tabs.len() + 1}" }
+    }
+    (tabs[0], tabs[1], tabs[2], tabs[3])
+}
+
+// The decimal number in text[from..to], 1 to 6 digits.
+priv fn read_number(text: str, from: u64, to: u64, line: u64) -> u64 fails { BadData } {
+    if to <= from || to - from > 6 {
+        fail BadData { line, reason: "expected a number" }
+    }
+    let n: u64 = 0
+    for i in from..to {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            fail BadData { line, reason: "expected a number" }
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}

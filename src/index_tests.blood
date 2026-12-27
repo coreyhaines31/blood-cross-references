@@ -1,0 +1,104 @@
+namespace xref
+
+// Sample data in the bundled file's format. It is made up for these tests and is not TSK.
+const SAMPLE: str = """
+    # sample data for tests, not TSK
+    1	1	1	1	43.1.1-3;58.11.3
+    1	1	1	2	19.33.6;43.1.1-3;19.33.9
+    1	1	1	3	58.11.3
+    1	1	2	1	18.26.7
+    43	3	16	1	45.5.8;62.4.9
+    """
+
+priv fn verse(book: u8, chapter: u16, v: u16) -> Verse {
+    Verse { book, chapter, verse: v }
+}
+
+priv fn displays(entries: Vec<Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in flatten(entries) {
+        out.push(r.display())
+    }
+    out
+}
+
+test "Index.from_text counts verses and entries" {
+    let idx = Index.from_text(SAMPLE.clone())?
+    assert idx.verse_count() == 3
+    assert idx.entry_count() == 5
+    assert idx.contains(verse(1, 1, 1))
+    assert !idx.contains(verse(1, 1, 3))
+}
+
+test "Index.entries returns entries as the data lists them" {
+    let idx = Index.from_text(SAMPLE.clone())?
+    let raw = idx.entries(verse(1, 1, 1))?
+    assert raw.len() == 3
+    assert raw[0].entry == 1
+    assert raw[1].entry == 2
+    assert reference_count(raw) == 6
+    assert raw[1].references[1] == Reference { book: 43, chapter: 1, verse: 1, end_chapter: 1, end_verse: 3 }
+}
+
+test "Index.lookup keeps each reference once, where it first appears" {
+    let idx = Index.from_text(SAMPLE.clone())?
+    let found = idx.lookup(verse(1, 1, 1), .None)?
+    // Entry 3 held only a repeat, so it is gone.
+    assert found.len() == 2
+    assert found[1].entry == 2
+    assert displays(found) == ["John 1:1-3", "Hebrews 11:3", "Psalms 33:6", "Psalms 33:9"]
+}
+
+test "Index.lookup stops at the limit, across entries" {
+    let idx = Index.from_text(SAMPLE.clone())?
+    let three = idx.lookup(verse(1, 1, 1), .Some(3))?
+    assert displays(three) == ["John 1:1-3", "Hebrews 11:3", "Psalms 33:6"]
+    assert three.len() == 2
+    let one = idx.lookup(verse(1, 1, 1), .Some(1))?
+    assert displays(one) == ["John 1:1-3"]
+    assert one.len() == 1
+    let zero = idx.lookup(verse(1, 1, 1), .Some(0))?
+    assert zero.is_empty()
+}
+
+test "Index.lookup returns nothing for a verse without entries" {
+    let idx = Index.from_text(SAMPLE.clone())?
+    assert idx.lookup(verse(1, 1, 3), .None)?.is_empty()
+    assert idx.lookup(verse(66, 22, 21), .Some(5))?.is_empty()
+}
+
+test "Index.from_bytes reads gzip and plain text alike" {
+    let plain = std.bytes.of_str(SAMPLE)
+    let packed = std.compress.gzip.compress(plain)
+    assert packed[0] == 0x1f
+    let a = Index.from_bytes(plain)?
+    let b = Index.from_bytes(packed)?
+    assert a.entry_count() == 5
+    assert b.entry_count() == 5
+    assert displays(b.lookup(verse(43, 3, 16), .None)?) == ["Romans 5:8", "1 John 4:9"]
+}
+
+test "Index.from_text reports the line of a malformed entry" {
+    let short = (try Index.from_text("# c\n1\t1\t1\t1\t2.1.1\n1\t1\t2\t1\n")).err()
+    assert short == .Some(BadData { line: 3, reason: "expected 5 tab-separated fields, found 4" })
+    let letters = (try Index.from_text("1\tx\t1\t1\t2.1.1\n")).err()
+    assert letters == .Some(BadData { line: 1, reason: "expected a number" })
+    let split = (try Index.from_text("1\t1\t1\t1\t2.1.1\n1\t1\t2\t1\t2.1.1\n1\t1\t1\t2\t2.1.2\n")).err()
+    assert split == .Some(BadData { line: 3, reason: "this verse's lines are not next to each other" })
+}
+
+test "Index.from_bytes refuses empty, damaged and non-text data" {
+    let empty = (try Index.from_text("# only a comment\n")).err()
+    assert empty == .Some(BadData { line: 0, reason: "no entries" })
+    let damaged: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0]
+    assert (try Index.from_bytes(damaged)).is_err()
+    let binary: Vec<u8> = [0xff, 0xfe, '\t']
+    let not_text = (try Index.from_bytes(binary)).err()
+    assert not_text == .Some(BadData { line: 0, reason: "not UTF-8 text" })
+}
+
+test "Index.lookup reports a bad reference with its line" {
+    let idx = Index.from_text("# c\n1\t1\t1\t1\t2.1.1;70.1.1\n")?
+    let r = try idx.lookup(verse(1, 1, 1), .None)
+    assert r == .Err(BadData { line: 2, reason: "\"70.1.1\": no book 70" })
+}
