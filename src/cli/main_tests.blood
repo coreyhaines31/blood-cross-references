@@ -1,0 +1,85 @@
+namespace xref.cli
+
+priv fn args(reference: str) -> Args {
+    Args { reference: [reference.clone()], json: false, limit: .None, flat: false, osis: false, data: .None }
+}
+
+test "the command line parses into Args" {
+    let a = cli.parse<Args>(["--json", "-n", "5", "1", "John", "4:8"])?
+    assert a.json
+    assert a.limit == .Some(5)
+    assert std.text.join(a.reference, " ") == "1 John 4:8"
+    assert a.data == .None
+    let d = cli.parse<Args>(["--data", "x.tsv", "--flat", "--osis", "Gen 1:1"])?
+    assert d.data == .Some("x.tsv")
+    assert d.flat && d.osis
+}
+
+test "bad options are usage errors" {
+    let r = try cli.parse<Args>(["--limit", "ten", "John 3:16"])
+    assert r is .Err(u) && u.code == 2
+    let unknown = try cli.parse<Args>(["--nope"])
+    assert unknown is .Err(u) && u.code == 2
+}
+
+test "run prints grouped references and exits 0" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        assert run(args("John 3:16")) == EXIT_OK
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 4
+        assert lines[0] == "John 3:16: 17 cross references (Treasury of Scripture Knowledge)"
+        assert lines[3] == "  3: John 3:15; Matthew 9:13; 1 Timothy 1:15; 1 Timothy 1:16"
+    }
+}
+
+test "run prints a flat, limited list" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let a = Args { limit: .Some(3), flat: true, ..args("Ps 23:1") }
+        assert run(a) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "Psalms 79:13\nPsalms 80:1\nIsaiah 40:11\n"
+        let o = Args { limit: .Some(2), flat: true, osis: true, ..args("Gen 1:1") }
+        assert run(o) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("Prov.8.22-Prov.8.24\nProv.16.4\n")
+    }
+}
+
+test "run prints JSON" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let a = Args { json: true, limit: .Some(2), ..args("Gen 1:1") }
+        assert run(a) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let c = std.json.Cursor.new(std.bytes.of_str(out))
+        assert c.field("count")?.as_u64()? == 2
+        assert c.field("verse")?.field("osis")?.as_str()? == "Gen.1.1"
+        assert out.contains("{\"display\":\"Proverbs 8:22-24\",\"osis\":\"Prov.8.22-Prov.8.24\",\"book\":20,\"chapter\":8,\"verse\":22,\"end_chapter\":8,\"end_verse\":24}")
+    }
+}
+
+test "run refuses bad input with status 2" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        assert run(args("Hezekiah 1:1")) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown book \"Hezekiah\"")
+        assert run(args("   ")) == EXIT_USAGE
+        assert run(args("John 3")) == EXIT_USAGE
+        assert run(Args { limit: .Some(0), ..args("John 3:16") }) == EXIT_USAGE
+        assert run(Args { json: true, ..args("John 99:1") }) == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"bad_reference\"")
+    }
+}
+
+test "run exits 1 when TSK lists nothing" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        assert run(args("Ps 23:7")) == EXIT_NONE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no cross references for Psalms 23:7")
+    }
+}
+
+test "run exits 3 when the data file is missing" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let a = Args { data: .Some("no/such/file.tsv.gz"), ..args("John 3:16") }
+        assert run(a) == EXIT_DATA
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read no/such/file.tsv.gz")
+    }
+}
