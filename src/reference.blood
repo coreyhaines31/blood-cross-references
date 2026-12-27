@@ -1,0 +1,177 @@
+/// Verses and references: parsing what a person types, and writing references back out.
+namespace xref
+
+/// One verse: book 1 to 66, chapter and verse from 1.
+@derive(Copy, Eq, Hash, Show)
+pub struct Verse {
+    pub book: u8
+    pub chapter: u16
+    pub verse: u16
+}
+
+/// A reference to one verse or a range of verses in one book. A single verse has
+/// `end_chapter == chapter` and `end_verse == verse`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Reference {
+    pub book: u8
+    pub chapter: u16
+    pub verse: u16
+    pub end_chapter: u16
+    pub end_verse: u16
+}
+
+/// Text that is not a verse reference, with the reason.
+@derive(Eq, Show)
+pub struct BadReference {
+    /// The text as given.
+    pub input: str
+    /// Why it was refused, as a sentence fragment such as "no verse number".
+    pub reason: str
+}
+
+/// Parses one verse as a person writes it: "John 3:16", "Gen 1:1", "1 Jn 4.8", "Ps. 23:1",
+/// "I Kings 8:27", or OSIS "John.3.16". In a book with one chapter, a bare number is the verse:
+/// "Jude 3" is Jude 1:3. Ranges ("John 3:16-17") and whole chapters ("John 3") are refused.
+pub fn Verse.parse(text: str) -> Verse fails { BadReference } {
+    let input = text.trim()
+    // The book is everything before the trailing run of digits, ':', '.' and spaces.
+    let cut = input.len()
+    while cut > 0 && is_number_char(input.byte(cut - 1)) {
+        cut -= 1
+    }
+    let start = cut
+    while start < input.len() && (input.byte(start) == ' ' || input.byte(start) == '.') {
+        start += 1
+    }
+    let book_part: str = input[0..cut].trim()
+    let numbers: str = input[start..].trim()
+    if book_part.is_empty() {
+        fail BadReference { input: input.clone(), reason: "no book name" }
+    }
+    if numbers.is_empty() {
+        fail BadReference { input: input.clone(), reason: "no chapter and verse" }
+    }
+    if input.contains("-") || input.contains(",") || input.contains(";") {
+        fail BadReference { input: input.clone(), reason: "give one verse, not a range or list" }
+    }
+    let book = find_book(book_part) catch {
+        UnknownBook { candidates, .. } => {
+            let reason = if candidates.is_empty() {
+                "unknown book \"$book_part\""
+            } else {
+                "\"$book_part\" could be ${std.text.join(candidates, ", ")}"
+            }
+            fail BadReference { input: input.clone(), reason }
+        },
+    }
+    let sep = numbers.find(":") ?? (numbers.find(".") ?? numbers.len())
+    let first = parse_number(numbers[0..sep].trim(), input)?
+    let has_verse = sep < numbers.len()
+    let chapter: u16 = if has_verse { first } else { 1 }
+    let verse: u16 = if has_verse { parse_number(numbers[sep + 1..].trim(), input)? } else { first }
+    if !has_verse && chapter_count(book) > 1 {
+        fail BadReference { input: input.clone(), reason: "no verse number (write chapter:verse)" }
+    }
+    if chapter < 1 || chapter > chapter_count(book) {
+        fail BadReference {
+            input: input.clone(),
+            reason: "${book_name(book)} has ${chapter_count(book)} ${if chapter_count(book) == 1 { "chapter" } else { "chapters" }}, not $chapter",
+        }
+    }
+    if verse < 1 {
+        fail BadReference { input: input.clone(), reason: "verse numbers start at 1" }
+    }
+    Verse { book, chapter, verse }
+}
+
+/// The verse as "John 3:16".
+pub fn Verse.display(v: Verse) -> str {
+    "${book_name(v.book)} ${v.chapter}:${v.verse}"
+}
+
+/// The verse as an OSIS reference, "John.3.16".
+pub fn Verse.osis(v: Verse) -> str {
+    "${book_osis(v.book)}.${v.chapter}.${v.verse}"
+}
+
+/// True when the reference covers more than one verse.
+pub fn Reference.is_range(r: Reference) -> bool {
+    r.end_chapter != r.chapter || r.end_verse != r.verse
+}
+
+/// The reference as "Romans 5:8", "Proverbs 8:22-24" or "Leviticus 12:1-13:59".
+pub fn Reference.display(r: Reference) -> str {
+    let out = "${book_name(r.book)} ${r.chapter}:${r.verse}"
+    if r.end_chapter != r.chapter {
+        out.push("-${r.end_chapter}:${r.end_verse}")
+    } else if r.end_verse != r.verse {
+        out.push("-${r.end_verse}")
+    }
+    out
+}
+
+/// The reference in OSIS form: "Rom.5.8" or "Prov.8.22-Prov.8.24".
+pub fn Reference.osis(r: Reference) -> str {
+    let osis = book_osis(r.book)
+    let out = "$osis.${r.chapter}.${r.verse}"
+    if r.is_range() {
+        out.push("-$osis.${r.end_chapter}.${r.end_verse}")
+    }
+    out
+}
+
+/// Parses the compact form the data file uses: "43.3.16", "20.8.22-24" or "3.12.1-13.59".
+pub fn Reference.parse_compact(text: str) -> Reference fails { BadReference } {
+    let dash = text.find("-") ?? text.len()
+    let head_text: str = text[0..dash].clone()
+    let head: Vec<str> = head_text.split(".")
+    if head.len() != 3 {
+        fail BadReference { input: text.clone(), reason: "expected book.chapter.verse" }
+    }
+    let book_number = parse_number(head[0], text)?
+    if book_number < 1 || book_number > 66 {
+        fail BadReference { input: text.clone(), reason: "no book $book_number" }
+    }
+    let book = book_number.to_u8()
+    let chapter = parse_number(head[1], text)?
+    let verse = parse_number(head[2], text)?
+    let end_chapter = chapter
+    let end_verse = verse
+    if dash < text.len() {
+        let tail_text: str = text[dash + 1..].clone()
+        let tail: Vec<str> = tail_text.split(".")
+        if tail.len() == 1 {
+            end_verse = parse_number(tail[0], text)?
+        } else if tail.len() == 2 {
+            end_chapter = parse_number(tail[0], text)?
+            end_verse = parse_number(tail[1], text)?
+        } else {
+            fail BadReference { input: text.clone(), reason: "bad range end" }
+        }
+    }
+    let last = chapter_count(book)
+    if chapter < 1 || verse < 1 || end_verse < 1 || chapter > last || end_chapter > last {
+        fail BadReference { input: text.clone(), reason: "no such chapter or verse" }
+    }
+    if end_chapter < chapter || (end_chapter == chapter && end_verse < verse) {
+        fail BadReference { input: text.clone(), reason: "range ends before it starts" }
+    }
+    Reference { book, chapter, verse, end_chapter, end_verse }
+}
+
+priv fn is_number_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || c == ':' || c == '.' || c == ' '
+}
+
+priv fn parse_number(digits: str, input: str) -> u16 fails { BadReference } {
+    if digits.is_empty() || digits.len() > 4 {
+        fail BadReference { input: input.clone(), reason: "bad number \"$digits\"" }
+    }
+    for c in digits.chars() {
+        if c < '0' || c > '9' {
+            fail BadReference { input: input.clone(), reason: "bad number \"$digits\"" }
+        }
+    }
+    let n = std.num.parse_u64(digits) ?? 0
+    n.to_u16()
+}
