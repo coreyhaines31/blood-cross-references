@@ -1,0 +1,145 @@
+/// The 66 books of the Protestant canon, numbered 1 (Genesis) to 66 (Revelation), with their
+/// names, OSIS abbreviations, chapter counts (KJV) and the spellings `find_book` accepts.
+namespace xref
+
+/// How many books there are.
+pub const BOOK_COUNT: u8 = 66
+
+const NAMES: [str; 66] = [
+    "Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy", "Joshua", "Judges", "Ruth",
+    "1 Samuel", "2 Samuel", "1 Kings", "2 Kings", "1 Chronicles", "2 Chronicles", "Ezra",
+    "Nehemiah", "Esther", "Job", "Psalms", "Proverbs", "Ecclesiastes", "Song of Solomon",
+    "Isaiah", "Jeremiah", "Lamentations", "Ezekiel", "Daniel", "Hosea", "Joel", "Amos",
+    "Obadiah", "Jonah", "Micah", "Nahum", "Habakkuk", "Zephaniah", "Haggai", "Zechariah",
+    "Malachi", "Matthew", "Mark", "Luke", "John", "Acts", "Romans", "1 Corinthians",
+    "2 Corinthians", "Galatians", "Ephesians", "Philippians", "Colossians", "1 Thessalonians",
+    "2 Thessalonians", "1 Timothy", "2 Timothy", "Titus", "Philemon", "Hebrews", "James",
+    "1 Peter", "2 Peter", "1 John", "2 John", "3 John", "Jude", "Revelation",
+]
+
+const OSIS: [str; 66] = [
+    "Gen", "Exod", "Lev", "Num", "Deut", "Josh", "Judg", "Ruth", "1Sam", "2Sam", "1Kgs", "2Kgs",
+    "1Chr", "2Chr", "Ezra", "Neh", "Esth", "Job", "Ps", "Prov", "Eccl", "Song", "Isa", "Jer",
+    "Lam", "Ezek", "Dan", "Hos", "Joel", "Amos", "Obad", "Jonah", "Mic", "Nah", "Hab", "Zeph",
+    "Hag", "Zech", "Mal", "Matt", "Mark", "Luke", "John", "Acts", "Rom", "1Cor", "2Cor", "Gal",
+    "Eph", "Phil", "Col", "1Thess", "2Thess", "1Tim", "2Tim", "Titus", "Phlm", "Heb", "Jas",
+    "1Pet", "2Pet", "1John", "2John", "3John", "Jude", "Rev",
+]
+
+const CHAPTERS: [u16; 66] = [
+    50, 40, 27, 36, 34, 24, 21, 4, 31, 24, 22, 25, 29, 36, 10, 13, 10, 42, 150, 31, 12, 8, 66,
+    52, 5, 48, 12, 14, 3, 9, 1, 4, 7, 3, 3, 3, 2, 14, 4, 28, 16, 24, 21, 28, 16, 16, 13, 6, 6, 4,
+    4, 5, 3, 6, 4, 3, 1, 13, 5, 5, 3, 5, 1, 1, 1, 22,
+]
+
+// Extra spellings, normalized the way `normalize_book` does: lowercase, no spaces or dots,
+// a leading ordinal as a digit. The full name and the OSIS abbreviation also match.
+const ALIASES: [str; 66] = [
+    "gen,ge,gn", "exod,exo,ex", "lev,le,lv", "num,nu,nm,nb", "deut,deu,de,dt",
+    "josh,jos,jsh", "judg,jdg,jg,jdgs", "ru,rth,rut", "1sam,1sa,1sm,1s", "2sam,2sa,2sm,2s",
+    "1kgs,1ki,1kin,1kg,1k", "2kgs,2ki,2kin,2kg,2k", "1chr,1ch,1chron", "2chr,2ch,2chron",
+    "ezr", "neh,ne", "esth,est,es", "jb", "ps,psa,psalm,pss,psm,pslm", "prov,pro,prv,pr",
+    "eccl,eccles,ecc,ec,qoh", "song,songofsongs,sos,so,sng,canticles,cant", "isa,is",
+    "jer,je,jr", "lam,la", "ezek,eze,ezk", "dan,da,dn", "hos,ho", "jl,joe", "am",
+    "obad,ob", "jon,jnh", "mic,mc", "nah,na", "hab,hb", "zeph,zep,zp", "hag,hg",
+    "zech,zec,zc", "mal,ml", "matt,mat,mt", "mk,mrk,mr", "lk,luk,lu", "jn,jhn,joh",
+    "ac,act", "rom,ro,rm", "1cor,1co", "2cor,2co", "gal,ga", "eph,ephes",
+    "phil,php,pp", "col", "1thess,1thes,1th", "2thess,2thes,2th", "1tim,1ti,1tm",
+    "2tim,2ti,2tm", "tit,ti", "phlm,philem,phm", "heb", "jas,jm", "1pet,1pe,1pt,1p",
+    "2pet,2pe,2pt,2p", "1jn,1jhn,1jo,1j", "2jn,2jhn,2jo,2j", "3jn,3jhn,3jo,3j", "jd",
+    "rev,re,rv,revelations",
+]
+
+/// A book name that matches no book, or the start of more than one.
+@derive(Eq, Show)
+pub struct UnknownBook {
+    /// The name as given.
+    pub name: str
+    /// Books whose names start with it, when there are several; empty when there are none.
+    pub candidates: Vec<str>
+}
+
+/// True when `book` is a book number, 1 to 66.
+pub fn is_book(book: u8) -> bool {
+    book >= 1 && book <= BOOK_COUNT
+}
+
+/// The English name of `book`, such as "1 John". Traps unless `is_book(book)`.
+pub fn book_name(book: u8) -> str {
+    NAMES[(book - 1).to_u64()]
+}
+
+/// The OSIS abbreviation of `book`, such as "1John". Traps unless `is_book(book)`.
+pub fn book_osis(book: u8) -> str {
+    OSIS[(book - 1).to_u64()]
+}
+
+/// How many chapters `book` has in the KJV. Traps unless `is_book(book)`.
+pub fn chapter_count(book: u8) -> u16 {
+    CHAPTERS[(book - 1).to_u64()]
+}
+
+/// Finds the book a name or abbreviation names: "Genesis", "Gen", "gn", "1 John", "I John",
+/// "First John", "1Jn", "Song of Songs", "Ps.", or the OSIS abbreviation. A unique start of a
+/// full name, three letters or longer, also matches ("Deuter").
+pub fn find_book(name: str) -> u8 fails { UnknownBook } {
+    let key = normalize_book(name)
+    if key.is_empty() {
+        fail UnknownBook { name: name.clone(), candidates: [] }
+    }
+    for i in 0..66u64 {
+        if key == normalize_book(NAMES[i]) || key == std.text.ascii_lower_str(OSIS[i]) {
+            return (i + 1).to_u8()
+        }
+        for alias in ALIASES[i].split(",") {
+            if key == alias {
+                return (i + 1).to_u8()
+            }
+        }
+    }
+    let candidates: Vec<str> = []
+    let found: u8 = 0
+    if key.len() >= 3 {
+        for i in 0..66u64 {
+            if normalize_book(NAMES[i]).starts_with(key) {
+                candidates.push(NAMES[i].clone())
+                found = (i + 1).to_u8()
+            }
+        }
+    }
+    if candidates.len() == 1 {
+        return found
+    }
+    fail UnknownBook { name: name.clone(), candidates }
+}
+
+/// Lowercases `name`, drops spaces and dots, and writes a leading ordinal ("I", "II", "III",
+/// "First", "2nd") as a digit: "I John" and "1 john" both become "1john".
+pub fn normalize_book(name: str) -> str {
+    let words: Vec<str> = []
+    for part in std.text.ascii_lower_str(name).replace(".", " ").split(" ") {
+        let word = part.trim()
+        if !word.is_empty() {
+            words.push(word)
+        }
+    }
+    let out: str = ""
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        if i == 0 && words.len() > 1 {
+            out.push(ordinal_digit(w))
+        } else {
+            out.push(w)
+        }
+    }
+    out
+}
+
+priv fn ordinal_digit(word: str) -> str {
+    match word {
+        "i" | "1st" | "first" => "1",
+        "ii" | "2nd" | "second" => "2",
+        "iii" | "3rd" | "third" => "3",
+        _ => word.clone(),
+    }
+}
