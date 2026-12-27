@@ -1,0 +1,218 @@
+/// The `xref` command: prints the TSK cross references for one verse.
+namespace xref.cli
+
+/// Found cross references.
+pub const EXIT_OK: u8 = 0
+/// The reference is valid, but TSK lists nothing for it (or the verse does not exist).
+pub const EXIT_NONE: u8 = 1
+/// Bad input: an unknown book, a malformed reference, or a bad option.
+pub const EXIT_USAGE: u8 = 2
+/// The data file is missing or damaged.
+pub const EXIT_DATA: u8 = 3
+
+/// The file name of the bundled data, looked for under `data/`.
+pub const DATA_FILE: str = "tsk.tsv.gz"
+
+/// Look up Treasury of Scripture Knowledge cross references for a Bible verse. Prints references only.
+@derive(cli.Command)
+@cli.Command(name: "xref", version: "0.1.0", after_help: "Examples:\n  xref \"John 3:16\"\n  xref --json \"Gen 1:1\"\n  xref --limit 10 \"Ps 23:1\"\n\nData file: --data PATH, else the XREF_DATA environment variable, else data/tsk.tsv.gz\nin the current directory, beside the program, or one directory above it.\n\nExit status: 0 found, 1 none for that verse, 2 bad input, 3 data missing or damaged.")
+pub struct Args {
+    @cli.Command(positional: true, value_name: "REFERENCE", help: "The verse, such as \"John 3:16\" or \"1 Jn 4:8\"")
+    reference: Vec<str>,
+    @cli.Command(help: "Print JSON instead of text")
+    json: bool,
+    @cli.Command(short: "n", value_name: "N", help: "Print at most N references, in TSK order")
+    limit: Option<u64>,
+    @cli.Command(help: "Print one reference per line, without entry numbers")
+    flat: bool,
+    @cli.Command(help: "Print OSIS references, such as Rom.5.8")
+    osis: bool,
+    @cli.Command(value_name: "PATH", help: "Read TSK data from PATH (.tsv or .tsv.gz)")
+    data: Option<str>,
+}
+
+@derive(std.Json)
+priv struct JsonReference {
+    display: str
+    osis: str
+    book: u8
+    chapter: u16
+    verse: u16
+    end_chapter: u16
+    end_verse: u16
+}
+
+@derive(std.Json)
+priv struct JsonEntry {
+    entry: u64
+    references: Vec<JsonReference>
+}
+
+@derive(std.Json)
+priv struct JsonVerse {
+    display: str
+    osis: str
+    book: u8
+    chapter: u16
+    verse: u16
+}
+
+@derive(std.Json)
+priv struct JsonResult {
+    query: str
+    verse: JsonVerse
+    source: str
+    count: u64
+    entries: Vec<JsonEntry>
+}
+
+@derive(std.Json)
+priv struct JsonFailure {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct JsonError {
+    error: JsonFailure
+}
+
+/// The program entry: parses the command line and runs it.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)
+    } catch {
+        u => cli.report(u),
+    }
+}
+
+/// Runs `xref` with parsed arguments, writing to standard output and error, and returns the
+/// exit status.
+pub fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let query = std.text.join(args.reference, " ").trim()
+    if query.is_empty() {
+        return refuse(args, "bad_reference", "give a verse reference, such as \"John 3:16\"", EXIT_USAGE)
+    }
+    if args.limit is .Some(n) && n == 0 {
+        return refuse(args, "bad_limit", "--limit must be at least 1", EXIT_USAGE)
+    }
+    let v = xref.Verse.parse(query) catch {
+        xref.BadReference { input, reason } => return refuse(args, "bad_reference", "\"$input\": $reason", EXIT_USAGE),
+    }
+    let .Some(path) = data_path(args.data) else {
+        return refuse(args, "no_data", "cannot find data/$DATA_FILE; pass --data PATH or set XREF_DATA", EXIT_DATA)
+    }
+    let idx = xref.Index.load(path) catch {
+        std.sys.IoError { .. } => return refuse(args, "no_data", "cannot read $path", EXIT_DATA),
+        xref.BadData { line, reason } => return refuse(args, "bad_data", "$path:$line: $reason", EXIT_DATA),
+    }
+    let entries = idx.lookup(v, args.limit) catch {
+        xref.BadData { line, reason } => return refuse(args, "bad_data", "$path:$line: $reason", EXIT_DATA),
+    }
+    let status = if entries.is_empty() { EXIT_NONE } else { EXIT_OK }
+    let out = if args.json {
+        "${std.json.encode(json_result(query, v, entries))}\n"
+    } else if entries.is_empty() {
+        ""
+    } else if args.flat {
+        flat_text(entries, args.osis)
+    } else {
+        grouped_text(v, entries, args.osis)
+    }
+    if entries.is_empty() {
+        std.sys.Stdio.eprintln("xref: TSK lists no cross references for ${v.display()}")
+    }
+    // A closed output pipe is not worth a different status.
+    std.sys.Stdio.write_out(out) ?? ()
+    status
+}
+
+/// Where to read the data: `explicit` when given, else `$XREF_DATA`, else the first
+/// `data/tsk.tsv.gz` that exists in the current directory, beside the program, or one
+/// directory above it. `.None` when there is none.
+pub fn data_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if explicit is .Some(p) {
+        return .Some(p.clone())
+    }
+    if std.sys.Env.var("XREF_DATA") is .Some(p) && !p.is_empty() {
+        return .Some(p.clone())
+    }
+    let candidates: Vec<str> = [std.path.join("data", DATA_FILE)]
+    let exe = std.sys.Process.self_path() ?? ""
+    if !exe.is_empty() {
+        let dir = std.path.parent(exe) ?? "."
+        candidates.push(std.path.join(std.path.join(dir, "data"), DATA_FILE))
+        let up = std.path.parent(dir) ?? "."
+        candidates.push(std.path.join(std.path.join(up, "data"), DATA_FILE))
+    }
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// The default text output: a heading, then one line per TSK entry.
+pub fn grouped_text(v: xref.Verse, entries: Vec<xref.Entry>, osis: bool) -> str {
+    let n = xref.reference_count(entries)
+    let out = "${v.display()}: $n ${if n == 1 { "cross reference" } else { "cross references" }} (Treasury of Scripture Knowledge)\n"
+    for e in entries {
+        let names: Vec<str> = []
+        for r in e.references {
+            names.push(show(r, osis))
+        }
+        out.push("  ${e.entry}: ${std.text.join(names, "; ")}\n")
+    }
+    out
+}
+
+/// One reference per line.
+pub fn flat_text(entries: Vec<xref.Entry>, osis: bool) -> str {
+    let out: str = ""
+    for r in xref.flatten(entries) {
+        out.push("${show(r, osis)}\n")
+    }
+    out
+}
+
+priv fn show(r: xref.Reference, osis: bool) -> str {
+    if osis { r.osis() } else { r.display() }
+}
+
+priv fn json_result(query: str, v: xref.Verse, entries: Vec<xref.Entry>) -> JsonResult {
+    let out: Vec<JsonEntry> = []
+    for e in entries {
+        let refs: Vec<JsonReference> = []
+        for r in e.references {
+            refs.push(JsonReference {
+                display: r.display(),
+                osis: r.osis(),
+                book: r.book,
+                chapter: r.chapter,
+                verse: r.verse,
+                end_chapter: r.end_chapter,
+                end_verse: r.end_verse,
+            })
+        }
+        out.push(JsonEntry { entry: e.entry, references: refs })
+    }
+    JsonResult {
+        query: query.clone(),
+        verse: JsonVerse { display: v.display(), osis: v.osis(), book: v.book, chapter: v.chapter, verse: v.verse },
+        source: "Treasury of Scripture Knowledge",
+        count: xref.reference_count(entries),
+        entries: out,
+    }
+}
+
+// Reports a failure on standard error (and as JSON on standard output with --json) and
+// returns `status`.
+priv fn refuse(args: Args, code: str, message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("xref: $message")
+    if args.json {
+        let body = std.json.encode(JsonError { error: JsonFailure { code: code.clone(), message: message.clone() } })
+        std.sys.Stdio.write_out("$body\n") ?? ()
+    }
+    status
+}

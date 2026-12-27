@@ -1,0 +1,60 @@
+namespace xref
+
+test "find_book reads full names and common abbreviations" {
+    assert find_book("Genesis")? == 1
+    assert find_book("gen")? == 1
+    assert find_book("Gn")? == 1
+    assert find_book("Ps.")? == 19
+    assert find_book("Psalm")? == 19
+    assert find_book("Song of Songs")? == 22
+    assert find_book("song of solomon")? == 22
+    assert find_book("Phil")? == 50
+    assert find_book("Phlm")? == 57
+    assert find_book("Judg")? == 7
+    assert find_book("Jude")? == 65
+    assert find_book("Rev")? == 66
+    assert find_book("Revelation")? == 66
+}
+
+test "find_book reads numbered books in each spelling" {
+    assert find_book("1 John")? == 62
+    assert find_book("1John")? == 62
+    assert find_book("I John")? == 62
+    assert find_book("First John")? == 62
+    assert find_book("1 Jn")? == 62
+    assert find_book("III John")? == 64
+    assert find_book("2 Kgs")? == 12
+    assert find_book("2nd Kings")? == 12
+    assert find_book("1Thess")? == 52
+}
+
+test "find_book takes a unique start of a full name" {
+    assert find_book("Deuter")? == 5
+    assert find_book("Lamen")? == 25
+}
+
+test "find_book names the candidates when a start is ambiguous" {
+    let e = try find_book("Jud")
+    assert e == .Err(UnknownBook { name: "Jud", candidates: ["Judges", "Jude"] })
+}
+
+test "find_book refuses unknown and empty names" {
+    let unknown = try find_book("Hezekiah")
+    assert unknown == .Err(UnknownBook { name: "Hezekiah", candidates: [] })
+    assert (try find_book("  ")).is_err()
+    assert (try find_book("Jo")).is_err()
+}
+
+test "book tables agree on names, OSIS and chapters" {
+    assert book_name(62) == "1 John"
+    assert book_osis(62) == "1John"
+    assert chapter_count(19) == 150
+    assert chapter_count(31) == 1
+    assert is_book(66)
+    assert !is_book(0)
+    assert !is_book(67)
+    for b in 1..=66u8 {
+        assert find_book(book_name(b))? == b
+        assert find_book(book_osis(b))? == b
+    }
+}

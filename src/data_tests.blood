@@ -1,0 +1,108 @@
+// Tests against the bundled TSK data, data/tsk.tsv.gz. Expected values were read from the
+// source file, ariseshinestudio/TSK tskxref.txt, not from this library's output.
+namespace xref
+
+priv fn bundled() -> Index needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    Index.load("data/tsk.tsv.gz")?
+}
+
+priv fn look(idx: Index, text: str, limit: Option<u64>) -> Vec<str> fails { BadReference, BadData } {
+    let out: Vec<str> = []
+    for r in flatten(idx.lookup(Verse.parse(text)?, limit)?) {
+        out.push(r.display())
+    }
+    out
+}
+
+test "bundled data has every TSK entry" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        assert idx.verse_count() == 29055
+        assert idx.entry_count() == 63681
+    }
+}
+
+test "John 3:16 lists TSK's three entries in order" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let entries = idx.lookup(Verse.parse("John 3:16")?, .None)?
+        assert entries.len() == 3
+        assert entries[0].entry == 1
+        assert entries[2].entry == 3
+        assert reference_count(entries) == 17
+        assert look(idx, "John 3:16", .None)? == [
+            "Luke 2:14", "Romans 5:8", "2 Corinthians 5:19-21", "Titus 3:4", "1 John 4:9",
+            "1 John 4:10", "1 John 4:19", "John 1:14", "John 1:18", "Genesis 22:12", "Mark 12:6",
+            "Romans 5:10", "Romans 8:32", "John 3:15", "Matthew 9:13", "1 Timothy 1:15",
+            "1 Timothy 1:16",
+        ]
+    }
+}
+
+test "Genesis 1:1 keeps ranges and splits comma lists" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let entries = idx.lookup(Verse.parse("Gen 1:1")?, .None)?
+        // TSK numbers Genesis 1:1's first entry 2.
+        assert entries[0].entry == 2
+        assert entries[0].references[0].display() == "Proverbs 8:22-24"
+        assert entries[0].references[3].display() == "John 1:1-3"
+        let all = look(idx, "Gen 1:1", .None)?
+        assert all.contains("Psalms 33:6")
+        assert all.contains("Psalms 33:9")
+        assert !all.contains("Psalms 33:6-9")
+    }
+}
+
+test "Genesis 1:26 drops references repeated from an earlier entry" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let v = Verse.parse("Genesis 1:26")?
+        assert reference_count(idx.entries(v)?) == 40
+        let entries = idx.lookup(v, .None)?
+        assert reference_count(entries) == 32
+        assert entries[2].references.len() == 10
+        assert entries[2].references[7].display() == "Acts 17:20"
+    }
+}
+
+test "the limit cuts across entries in TSK order" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let nine = look(idx, "John 3:16", .Some(9))?
+        assert nine.len() == 9
+        assert nine[7] == "John 1:14"
+        assert nine[8] == "John 1:18"
+        let ten = look(idx, "Ps 23:1", .Some(10))?
+        assert ten.len() == 10
+        assert ten[0] == "Psalms 79:13"
+        assert ten[9] == "Micah 5:2"
+    }
+}
+
+test "numbered and one-chapter books resolve" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let first = look(idx, "1 Jn 4:8", .Some(5))?
+        assert first == ["1 John 2:4", "1 John 2:9", "1 John 3:6", "John 8:54", "John 8:55"]
+        let jude = idx.lookup(Verse.parse("Jude 3")?, .None)?
+        assert jude.len() == 5
+        assert jude[4].references[0].display() == "Ephesians 1:1"
+    }
+}
+
+test "a cross-chapter range from the source survives" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        let lev = look(idx, "Lev 7:21", .Some(3))?
+        assert lev == ["Leviticus 5:2", "Leviticus 5:3", "Leviticus 12:1-13:59"]
+    }
+}
+
+test "verses TSK does not list come back empty" {
+    provide { std.sys.SystemFs } {
+        let idx = bundled()?
+        assert look(idx, "Ps 23:7", .None)?.is_empty()
+        assert look(idx, "Jude 26", .None)?.is_empty()
+    }
+}
